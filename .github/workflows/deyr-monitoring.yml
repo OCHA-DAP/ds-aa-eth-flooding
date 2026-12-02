@@ -2,12 +2,17 @@ name: ond-monitoring
 
 # Daily refresh of the Deyr flood-monitoring dashboard: fetch the latest
 # operational GloFAS forecast from EWDS, extract the station cells to blob,
-# rebuild docs/index.html and commit it (GitHub Pages redeploys on push).
+# rebuild docs/index.html and commit it (GitHub Pages redeploys on push), then
+# email the day's result to Listmonk list 103 only (analysis/send_email.py:
+# one email per new forecast issue while the forecast covers October to
+# December; the catch-up run skips an issue already emailed).
 #
-# Required repository secrets:
+# Required secrets:
 #   EWDS_API_KEY                the key from ~/.cdsapirc (EWDS / CDS account)
 #   DSCI_AZ_BLOB_DEV_SAS        read SAS token for the dev storage account
 #   DSCI_AZ_BLOB_DEV_SAS_WRITE  write SAS token for the dev storage account
+#   DSCI_LISTMONK_API_URL, DSCI_LISTMONK_API_USERNAME, DSCI_LISTMONK_API_KEY
+#                               (organisation secrets) for the email
 
 # The operational issue usually lands on EWDS around 10:00-10:15 UTC. The
 # fetch always takes the newest available issue, so the first run normally
@@ -41,7 +46,8 @@ jobs:
       - name: Install dependencies
         run: >
           pip install cdsapi ocha-stratus pandas numpy xarray netcdf4
-          geopandas pyyaml requests pyarrow
+          geopandas pyyaml requests pyarrow matplotlib
+          "ocha-relay @ git+https://github.com/OCHA-DAP/ocha-relay.git@v0.3.0"
 
       - name: Write EWDS credentials
         run: |
@@ -59,6 +65,7 @@ jobs:
         run: python analysis/fetch_glofas_reanalysis_recent.py
 
       - name: Build dashboard
+        id: build
         run: python analysis/make_dashboard.py
 
       - name: Commit and push the page
@@ -73,3 +80,17 @@ jobs:
             git pull --rebase origin main
             git push origin main
           fi
+
+      - name: Email the result (list 103 only)
+        # also when the page commit failed: the email reads the payload the build step saved
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          # ocha-relay reads DSCI_LISTMONK_BASE_URL; the organisation secret is DSCI_LISTMONK_API_URL
+          DSCI_LISTMONK_BASE_URL: ${{ secrets.DSCI_LISTMONK_API_URL }}
+          DSCI_LISTMONK_API_USERNAME: ${{ secrets.DSCI_LISTMONK_API_USERNAME }}
+          DSCI_LISTMONK_API_KEY: ${{ secrets.DSCI_LISTMONK_API_KEY }}
+          DRY_RUN: ${{ vars.EMAIL_DRY_RUN || 'false' }}
+          TEST_EMAIL: ${{ vars.EMAIL_TEST || 'false' }}
+          # the 11:15 run waits for a complete ensemble; the 14:15 catch-up (and a manual run) sends anyway
+          EMAIL_FINAL_RUN: ${{ github.event_name != 'schedule' || github.event.schedule == '15 14 * * *' }}
+        run: python analysis/send_email.py

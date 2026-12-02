@@ -240,6 +240,9 @@ def main() -> None:
               "The operational GloFAS system may have been upgraded - re-check the map viewer "
               "thresholds and update THRESHOLD_VERSION_PIN.")
 
+    ens_all = fc[fc["product_type"] != "control_forecast"]
+    n_members = int(ens_all.groupby(["station_id", "leadtime_days"])["number"].nunique().min()) if len(ens_all) else 0
+
     stations_payload = []
     for _, meta in mapping.iterrows():
         sid = meta["station_id"]
@@ -301,6 +304,7 @@ def main() -> None:
         "issued": issue.strftime("%Y-%m-%d"),
         "generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "threshold_version": version,
+        "n_members": n_members,  # fewest ensemble members at any station and lead (50 when complete)
         "reanalysis_to": recent["valid_time"].max().strftime("%Y-%m-%d") if len(recent) else None,
         "trigger_reached": trigger_reached,
         "rivers_status": rivers_status,
