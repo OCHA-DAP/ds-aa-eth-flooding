@@ -26,7 +26,7 @@ variables:
 
 .libs: &libs
   - pypi: { package: "ocha-stratus==0.1.7" }
-  - pypi: { package: "sqlalchemy==2.0.36" }
+  - pypi: { package: "sqlalchemy==2.0.58" }  # pandas 3.1 needs >= 2.0.42 to recognise the engine (job failed from 3 Dec 2026)
   - pypi: { package: "psycopg2-binary==2.9.10" }
 
 resources:
