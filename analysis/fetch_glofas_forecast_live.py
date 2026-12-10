@@ -21,6 +21,7 @@ mid-publication), which is downloaded again; always rebuilds the parquet.
 
 import logging
 import os
+import zipfile
 from pathlib import Path
 
 import cdsapi
@@ -120,6 +121,20 @@ def load_cells() -> pd.DataFrame:
     return cells[["station_id", "cell_lon", "cell_lat"]]
 
 
+def unzip_inplace(path: Path) -> None:
+    """The new EWDS form zips downloads by default (10 Dec 2026). Requests ask
+    for "unarchived", but a zip can still arrive (or sit on blob from a run
+    before that): replace it with the netCDF inside."""
+    if not zipfile.is_zipfile(path):
+        return
+    with zipfile.ZipFile(path) as z:
+        names = [n for n in z.namelist() if n.endswith(".nc")]
+        if len(names) != 1:
+            raise ValueError(f"{path.name}: expected one .nc in the zip, found {names}")
+        data = z.read(names[0])
+    path.write_bytes(data)
+
+
 def discharge_var(ds: xr.Dataset) -> str:
     return next(v for v in ds.data_vars if "dis" in v.lower())
 
@@ -163,8 +178,10 @@ def download(client, issue, product, area, local: Path, blob_name: str) -> None:
         "day": f"{issue.day:02d}",
         "leadtime_hour": LEADTIME_HOURS,
         "data_format": "netcdf",
+        "download_format": "unarchived",
         "area": area,
     }, str(local))
+    unzip_inplace(local)
     with open(local, "rb") as f:
         stratus.upload_blob_data(
             f.read(), blob_name, stage=STAGE, container_name=CONTAINER,
@@ -189,6 +206,7 @@ def fetch_issue(client, issue, cells, existing) -> list:
                     local.write_bytes(
                         stratus.load_blob_data(blob_name, stage=STAGE, container_name=CONTAINER)
                     )
+                    unzip_inplace(local)
                     log.info(f"{stem}: pulled raw from blob")
                 else:
                     download(client, issue, product, area, local, blob_name)

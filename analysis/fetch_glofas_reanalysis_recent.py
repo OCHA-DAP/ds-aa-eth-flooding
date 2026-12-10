@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 import cdsapi
@@ -111,10 +112,14 @@ def main() -> None:
                 "month": [f"{m:02d}"],
                 "day": [f"{d:02d}" for d in part.index.day],
                 "data_format": "netcdf",
+                "download_format": "unarchived",
                 "area": area,
             }
             out = tmp / f"{box}_{y}{m:02d}.nc"
             c.retrieve("cems-glofas-historical", req, str(out))
+            if zipfile.is_zipfile(out):  # the new EWDS form zips by default (10 Dec 2026)
+                with zipfile.ZipFile(out) as z:
+                    out.write_bytes(z.read(next(n for n in z.namelist() if n.endswith(".nc"))))
             ds = xr.open_dataset(out)
             var = next(v for v in ds.data_vars if "dis" in v.lower())
             tname = "valid_time" if "valid_time" in ds[var].dims else "time"
