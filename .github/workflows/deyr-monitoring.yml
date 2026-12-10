@@ -56,12 +56,26 @@ jobs:
           key: ${{ secrets.EWDS_API_KEY }}
           EOF
 
-      - name: Fetch latest operational forecast
+      - name: Fetch latest v4 forecast
+        run: python analysis/fetch_glofas_forecast_live.py
+
+      - name: Fetch latest v5 forecast (optional)
+        continue-on-error: true
+        timeout-minutes: 40
+        env:
+          GLOFAS_VERSION: v5
         run: python analysis/fetch_glofas_forecast_live.py
 
       - name: Fetch recent reanalysis (context on the charts; optional)
         continue-on-error: true
         timeout-minutes: 30
+        run: python analysis/fetch_glofas_reanalysis_recent.py
+
+      - name: Fetch recent v5 reanalysis (optional)
+        continue-on-error: true
+        timeout-minutes: 30
+        env:
+          GLOFAS_VERSION: v5
         run: python analysis/fetch_glofas_reanalysis_recent.py
 
       - name: Build dashboard

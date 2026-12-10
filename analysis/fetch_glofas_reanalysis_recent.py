@@ -29,7 +29,10 @@ import yaml
 
 STAGE = "dev"
 PROJECT_PREFIX = "ds-aa-eth-flooding"
-OUT_BLOB = f"{PROJECT_PREFIX}/processed/glofas/glofas_reanalysis_recent.parquet"
+# GLOFAS_VERSION=v5 keeps the v5.0 intermediate reanalysis in its own file
+V5 = os.environ.get("GLOFAS_VERSION", "v4").lower() == "v5"
+SYSTEM_VERSION = "version_5_0" if V5 else "version_4_0"
+OUT_BLOB = f"{PROJECT_PREFIX}/processed/glofas/glofas_reanalysis_recent{'_v5' if V5 else ''}.parquet"
 DAYS_KEPT = 60
 CONSTRAINTS_URL = (
     "https://ewds.climate.copernicus.eu/api/catalogue/v1/collections/"
@@ -56,7 +59,7 @@ def latest_available() -> pd.Timestamp:
     cons = requests.get(CONSTRAINTS_URL, timeout=60).json()
     dates = []
     for b in cons:
-        if "version_4_0" not in b.get("system_version", []) or "intermediate" not in b.get("product_type", []):
+        if SYSTEM_VERSION not in b.get("system_version", []) or "intermediate" not in b.get("product_type", []):
             continue
         for y in b.get("year", []):
             for m in b.get("month", []):
@@ -88,7 +91,7 @@ def main() -> None:
     if days.empty:
         log.info(f"reanalysis up to date (latest published {latest.date()})")
         return
-    log.info(f"fetching v4 intermediate reanalysis for {len(days)} days, {days[0].date()} to {days[-1].date()}")
+    log.info(f"fetching {SYSTEM_VERSION} intermediate reanalysis for {len(days)} days, {days[0].date()} to {days[-1].date()}")
 
     cells = stratus.load_csv_from_blob(f"{PROJECT_PREFIX}/raw/glofas/stations_v5_cells.csv", stage=STAGE)
     cells["box"] = cells["v5_lon"].map(box_of)
@@ -99,7 +102,7 @@ def main() -> None:
         sts = cells[cells["box"] == box]
         for (y, m), part in pd.Series(days, index=days).groupby([days.year, days.month]):
             req = {
-                "system_version": "version_4_0",
+                "system_version": SYSTEM_VERSION,
                 "hydrological_model": "lisflood",
                 "product_type": "intermediate",
                 "variable": "average_river_discharge_in_the_last_24_hours",

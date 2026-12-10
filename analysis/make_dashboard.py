@@ -202,44 +202,8 @@ def pick_threshold_version(fc: pd.DataFrame, rean: pd.DataFrame, rivers: pd.Seri
     return best, scores
 
 
-def main() -> None:
-    fc = stratus.load_parquet_from_blob(
-        f"{PROJECT_PREFIX}/processed/glofas/glofas_forecast_latest.parquet", stage=STAGE
-    )
-    levels = stratus.load_csv_from_blob(
-        f"{PROJECT_PREFIX}/processed/glofas/ond_trigger_levels.csv", stage=STAGE
-    ).set_index("station_id")
-    levels = levels[levels["river"].isin(RIVERS)]
-    mapping = stratus.load_csv_from_blob(
-        f"{PROJECT_PREFIX}/processed/glofas/station_zone_mapping_all.csv", stage=STAGE
-    )
-    mapping = mapping[mapping["station_id"].isin(levels.index)]
-
-    fc["issued_time"] = pd.to_datetime(fc["issued_time"])
-    fc["valid_time"] = pd.to_datetime(fc["valid_time"])
-    issue = fc["issued_time"].max()
-    fc = fc[(fc["issued_time"] == issue) & fc["station_id"].isin(levels.index)]
-
-    try:
-        recent = stratus.load_parquet_from_blob(
-            f"{PROJECT_PREFIX}/processed/glofas/glofas_reanalysis_recent.parquet", stage=STAGE
-        )
-        recent["valid_time"] = pd.to_datetime(recent["valid_time"])
-        recent = recent[recent["valid_time"] > recent["valid_time"].max() - pd.Timedelta(days=RECENT_DAYS)]
-    except Exception as exc:
-        print(f"no recent reanalysis ({type(exc).__name__}): the charts show the forecast only")
-        recent = pd.DataFrame(columns=["station_id", "valid_time", "discharge"])
-
-    rivers_series = mapping.set_index("station_id")["river"]
-    matched, match_scores = pick_threshold_version(fc, load_reanalysis_by_version(), rivers_series)
-    version = THRESHOLD_VERSION_PIN or matched
-    print(f"thresholds: {version} (pinned) | climatology match: {matched} "
-          f"(spread per version: { {k: round(v, 2) for k, v in match_scores.items()} })")
-    if matched != version:
-        print(f"WARNING: forecast climatology now matches {matched}, not the pinned {version}. "
-              "The operational GloFAS system may have been upgraded - re-check the map viewer "
-              "thresholds and update THRESHOLD_VERSION_PIN.")
-
+def build_block(fc: pd.DataFrame, levels: pd.DataFrame, mapping: pd.DataFrame, recent: pd.DataFrame) -> tuple:
+    """Station and river status for one forecast issue against one set of thresholds."""
     ens_all = fc[fc["product_type"] != "control_forecast"]
     n_members = int(ens_all.groupby(["station_id", "leadtime_days"])["number"].nunique().min()) if len(ens_all) else 0
 
@@ -299,6 +263,93 @@ def main() -> None:
             "stations_over": [s["id"] for s in sts if s["reached"]],
         }
     trigger_reached = any(r["reached"] for r in rivers_status.values())
+    return stations_payload, rivers_status, trigger_reached, n_members
+
+
+def load_recent(blob: str) -> pd.DataFrame:
+    try:
+        recent = stratus.load_parquet_from_blob(f"{PROJECT_PREFIX}/processed/glofas/{blob}", stage=STAGE)
+        recent["valid_time"] = pd.to_datetime(recent["valid_time"])
+        return recent[recent["valid_time"] > recent["valid_time"].max() - pd.Timedelta(days=RECENT_DAYS)]
+    except Exception as exc:
+        print(f"no recent reanalysis in {blob} ({type(exc).__name__}): the charts show the forecast only")
+        return pd.DataFrame(columns=["station_id", "valid_time", "discharge"])
+
+
+def build_v5_block(mapping: pd.DataFrame) -> dict | None:
+    """The GloFAS v5.0 forecast against the v5 thresholds (make_v5_trigger_levels.py).
+    None when either is not on blob yet: the page then shows v4 only."""
+    try:
+        fc = stratus.load_parquet_from_blob(
+            f"{PROJECT_PREFIX}/processed/glofas/glofas_forecast_latest_v5.parquet", stage=STAGE)
+        levels = stratus.load_csv_from_blob(
+            f"{PROJECT_PREFIX}/processed/glofas/ond_trigger_levels_v5.csv", stage=STAGE
+        ).set_index("station_id")
+    except Exception as exc:
+        print(f"no v5 block ({type(exc).__name__}): the page shows v4 only")
+        return None
+    levels = levels[levels["river"].isin(RIVERS)]
+    mapping = mapping[mapping["station_id"].isin(levels.index)]
+    fc["issued_time"] = pd.to_datetime(fc["issued_time"])
+    fc["valid_time"] = pd.to_datetime(fc["valid_time"])
+    issue = fc["issued_time"].max()
+    fc = fc[(fc["issued_time"] == issue) & fc["station_id"].isin(levels.index)]
+    recent = load_recent("glofas_reanalysis_recent_v5.parquet")
+    stations, status, reached, n_members = build_block(fc, levels, mapping, recent)
+    if not stations:
+        return None
+    print(f"v5 block: issue {issue:%Y-%m-%d}, {len(stations)} stations, "
+          f"rivers reached: {[r for r, v in status.items() if v['reached']] or 'none'}")
+    return {
+        "issued": issue.strftime("%Y-%m-%d"),
+        "n_members": n_members,
+        "reanalysis_to": recent["valid_time"].max().strftime("%Y-%m-%d") if len(recent) else None,
+        "trigger_reached": reached,
+        "rivers_status": status,
+        "stations": stations,
+    }
+
+
+def main() -> None:
+    fc = stratus.load_parquet_from_blob(
+        f"{PROJECT_PREFIX}/processed/glofas/glofas_forecast_latest.parquet", stage=STAGE
+    )
+    levels = stratus.load_csv_from_blob(
+        f"{PROJECT_PREFIX}/processed/glofas/ond_trigger_levels.csv", stage=STAGE
+    ).set_index("station_id")
+    levels = levels[levels["river"].isin(RIVERS)]
+    mapping = stratus.load_csv_from_blob(
+        f"{PROJECT_PREFIX}/processed/glofas/station_zone_mapping_all.csv", stage=STAGE
+    )
+    mapping = mapping[mapping["station_id"].isin(levels.index)]
+
+    fc["issued_time"] = pd.to_datetime(fc["issued_time"])
+    fc["valid_time"] = pd.to_datetime(fc["valid_time"])
+    issue = fc["issued_time"].max()
+    fc = fc[(fc["issued_time"] == issue) & fc["station_id"].isin(levels.index)]
+
+    try:
+        recent = stratus.load_parquet_from_blob(
+            f"{PROJECT_PREFIX}/processed/glofas/glofas_reanalysis_recent.parquet", stage=STAGE
+        )
+        recent["valid_time"] = pd.to_datetime(recent["valid_time"])
+        recent = recent[recent["valid_time"] > recent["valid_time"].max() - pd.Timedelta(days=RECENT_DAYS)]
+    except Exception as exc:
+        print(f"no recent reanalysis ({type(exc).__name__}): the charts show the forecast only")
+        recent = pd.DataFrame(columns=["station_id", "valid_time", "discharge"])
+
+    rivers_series = mapping.set_index("station_id")["river"]
+    matched, match_scores = pick_threshold_version(fc, load_reanalysis_by_version(), rivers_series)
+    version = THRESHOLD_VERSION_PIN or matched
+    print(f"thresholds: {version} (pinned) | climatology match: {matched} "
+          f"(spread per version: { {k: round(v, 2) for k, v in match_scores.items()} })")
+    if matched != version:
+        print(f"WARNING: forecast climatology now matches {matched}, not the pinned {version}. "
+              "The operational GloFAS system may have been upgraded - re-check the map viewer "
+              "thresholds and update THRESHOLD_VERSION_PIN.")
+
+    stations_payload, rivers_status, trigger_reached, n_members = build_block(fc, levels, mapping, recent)
+    v5 = build_v5_block(mapping)
 
     payload = {
         "issued": issue.strftime("%Y-%m-%d"),
@@ -312,6 +363,7 @@ def main() -> None:
         "rivers": load_river_cells(),
         "stations": stations_payload,
         "rain": load_basin_rain(),
+        "v5": v5,  # GloFAS v5.0 forecast against v5 thresholds; the email and run log stay on v4
     }
     update_run_log(issue, rivers_status)
 
