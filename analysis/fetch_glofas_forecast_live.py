@@ -206,11 +206,11 @@ def fetch_issue(client, issue, cells, existing) -> list:
                     local.write_bytes(
                         stratus.load_blob_data(blob_name, stage=STAGE, container_name=CONTAINER)
                     )
-                    unzip_inplace(local)
                     log.info(f"{stem}: pulled raw from blob")
                 else:
                     download(client, issue, product, area, local, blob_name)
                     log.info(f"{stem}: downloaded + uploaded")
+            unzip_inplace(local)  # also a zip left in scratch or on blob by an earlier run
             # EWDS can serve an issue before all its members are published
             # (2026-10-12: 15 and 20 of 50), and it caches the answer to an
             # identical request, so the retry widens the box by one grid row

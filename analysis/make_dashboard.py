@@ -105,7 +105,7 @@ def load_river_cells() -> list:
         return []
 
 
-def update_run_log(issue: pd.Timestamp, rivers_status: dict) -> None:
+def update_run_log(issue: pd.Timestamp, rivers_status: dict, v5: dict) -> None:
     try:
         log = json.loads(stratus.load_blob_data(RUN_LOG_BLOB, stage=STAGE, container_name="projects"))
     except Exception:
@@ -117,6 +117,9 @@ def update_run_log(issue: pd.Timestamp, rivers_status: dict) -> None:
         "issue": issue.strftime("%Y-%m-%d"),
         "checked_at": datetime.now(timezone.utc).strftime("%H:%M UTC"),
         "reached": reached,
+        "v5_processed": v5["processed"],
+        "issue_v5": v5.get("issued"),
+        "reached_v5": [r for r, v in v5["rivers_status"].items() if v["reached"]] if v5["processed"] else None,
     }
     log = [e for e in log if e.get("date") != today]
     log.insert(0, entry)
@@ -276,9 +279,27 @@ def load_recent(blob: str) -> pd.DataFrame:
         return pd.DataFrame(columns=["station_id", "valid_time", "discharge"])
 
 
-def build_v5_block(mapping: pd.DataFrame) -> dict | None:
+def build_v5_block(mapping: pd.DataFrame) -> dict:
     """The GloFAS v5.0 forecast against the v5 thresholds (make_v5_trigger_levels.py).
-    None when either is not on blob yet: the page then shows v4 only."""
+    v5 never stands in for v4, and an older v5 issue is never shown as today's: when this
+    run's v5 download failed (V5_FETCH, the workflow step outcome) or the block cannot be
+    built, the block is {"processed": False, "reason": ...} and the page and email say
+    "version 5 not processed" while version 4 is processed and shown as usual."""
+    fetch = os.environ.get("V5_FETCH", "success")  # unset in a local run
+    if fetch != "success":
+        print(f"WARNING v5 download step: {fetch}; version 5 not processed in this run")
+        return {"processed": False, "reason": "download"}
+    try:
+        block = _v5_block(mapping)
+    except Exception as exc:  # noqa: BLE001 - v5 must never stop the v4 page and email
+        print(f"WARNING v5 block failed ({type(exc).__name__}: {exc}); version 5 not processed in this run")
+        return {"processed": False, "reason": "processing"}
+    if block is None:
+        return {"processed": False, "reason": "processing"}
+    return {"processed": True, **block}
+
+
+def _v5_block(mapping: pd.DataFrame) -> dict | None:
     try:
         fc = stratus.load_parquet_from_blob(
             f"{PROJECT_PREFIX}/processed/glofas/glofas_forecast_latest_v5.parquet", stage=STAGE)
@@ -286,7 +307,7 @@ def build_v5_block(mapping: pd.DataFrame) -> dict | None:
             f"{PROJECT_PREFIX}/processed/glofas/ond_trigger_levels_v5.csv", stage=STAGE
         ).set_index("station_id")
     except Exception as exc:
-        print(f"no v5 block ({type(exc).__name__}): the page shows v4 only")
+        print(f"no v5 forecast or thresholds on blob ({type(exc).__name__})")
         return None
     levels = levels[levels["river"].isin(RIVERS)]
     mapping = mapping[mapping["station_id"].isin(levels.index)]
@@ -298,6 +319,7 @@ def build_v5_block(mapping: pd.DataFrame) -> dict | None:
     stations, status, reached, n_members = build_block(fc, levels, mapping, recent)
     if not stations:
         return None
+    json.dumps(stations, allow_nan=False)  # a NaN at a v5 cell fails here, not in the page build
     print(f"v5 block: issue {issue:%Y-%m-%d}, {len(stations)} stations, "
           f"rivers reached: {[r for r, v in status.items() if v['reached']] or 'none'}")
     return {
@@ -363,9 +385,9 @@ def main() -> None:
         "rivers": load_river_cells(),
         "stations": stations_payload,
         "rain": load_basin_rain(),
-        "v5": v5,  # GloFAS v5.0 forecast against v5 thresholds; the email and run log stay on v4
+        "v5": v5,  # GloFAS v5.0 against v5 thresholds, or {"processed": False}; v4 above is always processed
     }
-    update_run_log(issue, rivers_status)
+    update_run_log(issue, rivers_status, v5)
 
     data_json = json.dumps(payload, allow_nan=False)
     stratus.upload_blob_data(

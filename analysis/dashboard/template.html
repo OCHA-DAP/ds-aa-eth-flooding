@@ -126,6 +126,7 @@ table.data td.over { color:#B34036; font-weight:600; }
   </header>
 
   <article>
+    <div id="v5note" class="callout" hidden></div>
     <div id="banner" class="banner"><span class="status">Loading</span></div>
     <div id="explain" class="callout"></div>
     <div id="windows" class="grid4"></div>
@@ -162,9 +163,8 @@ table.data td.over { color:#B34036; font-weight:600; }
 
     <section id="v4sec" hidden>
       <h2>GloFAS version 4</h2>
-      <p>GloFAS moved to version 5 on 10 December 2026 and keeps producing version 4 for 10 more months.
-         EWDS adds the version 4 forecasts issued after 8 December 2026 once their archiving is complete.
-         Below, the latest version 4 forecast against the version 4 thresholds.</p>
+      <p>GloFAS moved to version 5 on 10 December 2026 and keeps producing version 4 for 10 more months.<span
+         id="v4lag"></span> Below, the latest version 4 forecast against the version 4 thresholds.</p>
       <p id="v4status"></p>
       <figure>
         <div class="smgrid" id="chartgrid4"></div>
@@ -221,10 +221,20 @@ table.data td.over { color:#B34036; font-weight:600; }
 
 <script>
 const DATA = __DASHBOARD_DATA__;
-/* GloFAS v5 leads the page when its block is there; v4 follows below it */
+/* GloFAS v5 leads the page when this run processed it; v4 follows below it. v5 never stands in
+   for v4: when v5 was not processed, a notice says so and v4 leads, as processed. */
 const V4 = { version: 4, issued: DATA.issued, n_members: DATA.n_members, reanalysis_to: DATA.reanalysis_to,
              trigger_reached: DATA.trigger_reached, rivers_status: DATA.rivers_status, stations: DATA.stations };
-const V5 = DATA.v5 ? { version: 5, ...DATA.v5 } : null;
+const V5 = DATA.v5 && DATA.v5.processed !== false ? { version: 5, ...DATA.v5 } : null;
+if (!V5) {
+  const why = DATA.v5 && DATA.v5.reason === "download"
+    ? " (the version 5 forecast download from EWDS did not complete)"
+    : (DATA.v5 ? " (the version 5 forecast could not be processed)" : "");
+  const n = document.getElementById("v5note");
+  n.hidden = false;
+  n.innerHTML = `<b>GloFAS version 5: not processed in this run</b>${why}. ` +
+    `<b>GloFAS version 4: processed</b>, shown below.`;
+}
 const M = V5 || V4;
 
 const RIVER_COLOR = {
@@ -490,6 +500,9 @@ renderTable(M, "tablebox");
 /* GloFAS version 4, below version 5 */
 if (V5) {
   document.getElementById("v4sec").hidden = false;
+  if (V4.issued < V5.issued)
+    document.getElementById("v4lag").textContent =
+      " EWDS adds the version 4 forecasts issued after " + fmtDate(V4.issued) + " once their archiving is complete.";
   const st4 = RIVERS.filter(r => (V4.rivers_status[r] || {}).reached);
   const in4 = V4.stations.some(s => s.leads.some(l => l.in_ond));
   document.getElementById("v4status").innerHTML =
