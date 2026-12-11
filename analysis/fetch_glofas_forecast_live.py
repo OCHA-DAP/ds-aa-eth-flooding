@@ -1,6 +1,6 @@
 """
-Fetch the latest operational GloFAS forecast (cems-glofas-forecast,
-system_version=operational, 51-member ECMWF-ENS driven) for the Somali-region
+Fetch the latest GloFAS v4.0 forecast (cems-glofas-forecast,
+system_version=version_4_0, forcing ecmwf_ifs, 51-member ECMWF-ENS driven) for the Somali-region
 box, extract at the station channel cells, and upload for the dashboard.
 
 The latest available issue date is discovered from the collection's
@@ -21,6 +21,7 @@ mid-publication), which is downloaded again; always rebuilds the parquet.
 
 import logging
 import os
+import zipfile
 from pathlib import Path
 
 import cdsapi
@@ -33,12 +34,16 @@ import yaml
 STAGE = "dev"
 CONTAINER = "projects"
 PROJECT_PREFIX = "ds-aa-eth-flooding"
-RAW_PREFIX = f"{PROJECT_PREFIX}/raw/glofas/forecast_live"
-OUT_PARQUET = f"{PROJECT_PREFIX}/processed/glofas/glofas_forecast_latest.parquet"
+# GLOFAS_VERSION=v5 fetches the v5.0 forecast into its own blobs (the watch's
+# v4 files keep their names); anything else fetches v4.0
+V5 = os.environ.get("GLOFAS_VERSION", "v4").lower() == "v5"
+SUFFIX = "_v5" if V5 else ""
+RAW_PREFIX = f"{PROJECT_PREFIX}/raw/glofas/forecast_live{SUFFIX}"
+OUT_PARQUET = f"{PROJECT_PREFIX}/processed/glofas/glofas_forecast_latest{SUFFIX}.parquet"
 
 SCRATCH_DIR = Path(
     os.environ.get("GLOFAS_SCRATCH", str(Path(__file__).resolve().parent / "scratch_glofas_rp"))
-) / "forecast_live"
+) / f"forecast_live{'_v5' if os.environ.get('GLOFAS_VERSION', 'v4').lower() == 'v5' else ''}"
 SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -62,6 +67,13 @@ def box_of(lon: float) -> str:
 LEADTIME_HOURS = [str(h) for h in range(24, 24 * 10 + 1, 24)]  # 1-10 days
 PRODUCTS = ["control_forecast", "ensemble_perturbed_forecasts"]
 ENSEMBLE_MEMBERS = 50  # perturbed members per operational issue (plus 1 control)
+# EWDS dropped system_version "operational" with the GloFAS v5 release on
+# 10 Dec 2026: requests name the version and the forcing, and the discharge
+# variable gained an "average_" prefix plus a timespan. v4.0 keeps being
+# produced for 10 months, but EWDS serves v4.0 issues only up to 8 Dec 2026
+# until their archiving is complete (EWDS notice, 10 Dec 2026). v5.0 issues
+# start on 9 Dec 2026 and are compared with v5 thresholds on the page.
+SYSTEM_VERSION = "version_5_0" if V5 else "version_4_0"
 CONSTRAINTS_URL = (
     "https://ewds.climate.copernicus.eu/api/catalogue/v1/collections/"
     "cems-glofas-forecast/constraints.json"
@@ -72,7 +84,9 @@ def latest_issue_date() -> pd.Timestamp:
     cons = requests.get(CONSTRAINTS_URL, timeout=60).json()
     dates = []
     for block in cons:
-        if "operational" not in block.get("system_version", []):
+        if SYSTEM_VERSION not in block.get("system_version", []):
+            continue
+        if "ensemble_perturbed_forecasts" not in block.get("product_type", []):
             continue
         for y in block.get("year", []):
             for m in block.get("month", []):
@@ -105,6 +119,20 @@ def load_cells() -> pd.DataFrame:
         )
         log.info("v5 cells not on blob yet: using v4 channel cells")
     return cells[["station_id", "cell_lon", "cell_lat"]]
+
+
+def unzip_inplace(path: Path) -> None:
+    """The new EWDS form zips downloads by default (10 Dec 2026). Requests ask
+    for "unarchived", but a zip can still arrive (or sit on blob from a run
+    before that): replace it with the netCDF inside."""
+    if not zipfile.is_zipfile(path):
+        return
+    with zipfile.ZipFile(path) as z:
+        names = [n for n in z.namelist() if n.endswith(".nc")]
+        if len(names) != 1:
+            raise ValueError(f"{path.name}: expected one .nc in the zip, found {names}")
+        data = z.read(names[0])
+    path.write_bytes(data)
 
 
 def discharge_var(ds: xr.Dataset) -> str:
@@ -140,17 +168,20 @@ def n_members(path: Path) -> int:
 
 def download(client, issue, product, area, local: Path, blob_name: str) -> None:
     client.retrieve("cems-glofas-forecast", {
-        "system_version": "operational",
-        "hydrological_model": "lisflood",
+        "system_version": SYSTEM_VERSION,
+        "forcing": "ecmwf_ifs",
         "product_type": product,
-        "variable": "river_discharge_in_the_last_24_hours",
+        "variable": "average_river_discharge_in_the_last_24_hours",
+        "timespan": "time_mean",
         "year": str(issue.year),
         "month": f"{issue.month:02d}",
         "day": f"{issue.day:02d}",
         "leadtime_hour": LEADTIME_HOURS,
         "data_format": "netcdf",
+        "download_format": "unarchived",
         "area": area,
     }, str(local))
+    unzip_inplace(local)
     with open(local, "rb") as f:
         stratus.upload_blob_data(
             f.read(), blob_name, stage=STAGE, container_name=CONTAINER,
@@ -179,6 +210,7 @@ def fetch_issue(client, issue, cells, existing) -> list:
                 else:
                     download(client, issue, product, area, local, blob_name)
                     log.info(f"{stem}: downloaded + uploaded")
+            unzip_inplace(local)  # also a zip left in scratch or on blob by an earlier run
             # EWDS can serve an issue before all its members are published
             # (2026-10-12: 15 and 20 of 50), and it caches the answer to an
             # identical request, so the retry widens the box by one grid row
@@ -204,7 +236,7 @@ def main() -> None:
     client = cdsapi.Client(url="https://ewds.climate.copernicus.eu/api", key=cfg["key"])
 
     latest = latest_issue_date()
-    log.info(f"latest operational issue on EWDS: {latest:%Y-%m-%d}")
+    log.info(f"latest {SYSTEM_VERSION} issue on EWDS: {latest:%Y-%m-%d}")
     cells = load_cells()
 
     existing = set(

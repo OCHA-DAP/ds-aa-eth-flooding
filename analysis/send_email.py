@@ -4,10 +4,11 @@ Daily email for the Ethiopia Riverine Flood Watch (Listmonk, via ocha-relay).
 One email per new GloFAS forecast issue while the forecast covers October to
 December (the days the page counts), sent after make_dashboard.py from the
 payload it saved (processed/dashboard/dashboard_data.json). The email states
-what the page shows: REACHED or NOT REACHED per river, each station's forecast
-peak against its threshold, a chart of the last 30 days and the 10-day
-forecast, and basin rainfall for information (rainfall does not change the
-river status).
+what the page shows, for GloFAS version 5 first and version 4 below it (each
+version's forecast against thresholds from the same version's reanalysis):
+REACHED or NOT REACHED per river, each station's forecast peak against its
+threshold, a chart of the last 30 days and the 10-day forecast; then basin
+rainfall for information (rainfall does not change the river status).
 
 Recipients: Listmonk list 103 only (decision 18 Nov 2026: the email goes to
 Pauline only). Any other list id is refused.
@@ -18,8 +19,9 @@ Run modes (strict parsing, safe defaults):
                    so the scheduled email for the same issue still goes out
 
 A live send (TEST_EMAIL=false) is recorded in processed/dashboard/email_log.json
-as soon as Listmonk accepts it, and an issue already in the log is not sent
-again (the workflow runs twice a day; the second run is a catch-up).
+as soon as Listmonk accepts it. An email goes out when either version has a new
+issue; a pair of issues already in the log is not sent again (the workflow runs
+twice a day; the second run is a catch-up).
 """
 
 import json
@@ -84,6 +86,29 @@ def long_date(d) -> str:
 
 def pct(r) -> str:
     return "n/a" if r is None else f"{r * 100:.0f}%"
+
+
+BLOCK_KEYS = ("issued", "n_members", "reanalysis_to", "trigger_reached", "rivers_status", "stations")
+
+
+def v5_processed(p: dict) -> bool:
+    return bool(p.get("v5")) and p["v5"].get("processed", True)
+
+
+def versions(p: dict) -> list[tuple[int, dict]]:
+    """(version, block) pairs, version 5 first when this run processed it. The payload keeps
+    version 4 at its top level (always processed) and version 5 under "v5", which is
+    {"processed": False, ...} when its download or processing failed: version 5 is then
+    reported as not processed and never replaced by version 4 or by an older issue."""
+    out = [(5, p["v5"])] if v5_processed(p) else []
+    return out + [(4, {k: p.get(k) for k in BLOCK_KEYS})]
+
+
+def v5_not_processed_line(p: dict) -> str:
+    why = {"download": " (the version 5 forecast download from EWDS did not complete)",
+           "processing": " (the version 5 forecast could not be processed)"}.get((p.get("v5") or {}).get("reason"), "")
+    return (f"<b>GloFAS version 5: not processed in this run</b>{why}. "
+            f"<b>GloFAS version 4: processed</b>, below.")
 
 
 # --- chart ------------------------------------------------------------------------------------------
@@ -159,7 +184,7 @@ def forecast_span(p: dict) -> tuple[str, str]:
 
 def headline(p: dict) -> str:
     reached = [r for r in RIVERS if p["rivers_status"][r]["reached"]]
-    return "REACHED: " + " and ".join(reached) if reached else "NOT REACHED"
+    return "REACHED " + " and ".join(reached) if reached else "NOT REACHED"
 
 
 def river_rows(p: dict) -> str:
@@ -229,40 +254,68 @@ def members_note(p: dict) -> str:
     return "" if n is None or n >= ENSEMBLE_MEMBERS else f" of {n} of {ENSEMBLE_MEMBERS} members (the rest not yet published)"
 
 
-def render(p: dict, chart_url: str) -> tuple[str, str]:
-    issued = pd.Timestamp(p["issued"])
-    first, last = forecast_span(p)
-    head = headline(p)
-    past_note = (f"Faint line: GloFAS reanalysis for the last 30 days, to {day_month(p['reanalysis_to'])}."
-                 if p.get("reanalysis_to") else "No recent reanalysis in this run.")
-    subject = f"Ethiopia riverine floods | {issued.day} {issued:%b %Y} | {head}"
-    if p["trigger_reached"]:
-        lead = (f"<b>{head}</b>. At least one station on "
-                f"{' and '.join(r for r in RIVERS if p['rivers_status'][r]['reached'])} is forecast at or "
+def lead_line(v: int, b: dict) -> str:
+    issued = f"version {v}, issued {long_date(b['issued'])}"
+    if not any(r["in_window"] for r in b["rivers_status"].values()):
+        return f"<b>NOT REACHED</b> ({issued}): no forecast day falls between 1 October and 31 December."
+    first, last = forecast_span(b)
+    if b["trigger_reached"]:
+        rivers = " and ".join(r for r in RIVERS if b["rivers_status"][r]["reached"])
+        return (f"<b>{headline(b)}</b> ({issued}): at least one station on {rivers} is forecast at or "
                 f"over its threshold between {day_month(first)} and {day_month(last)}.")
-    else:
-        lead = (f"<b>NOT REACHED</b>. No station on the Wabi Shebelle or the Genale Dawa is forecast at "
-                f"or over its threshold between {day_month(first)} and {day_month(last)}.")
-    body = f"""
-<p style='font-size:15px;max-width:760px'>{lead}</p>
-<p style='font-size:13px;color:#444;margin-top:0;max-width:760px'>GloFAS forecast issued {long_date(issued)},
-ensemble median{members_note(p)}, 9 stations in the Shabelle, Afder, Liban and Daawa zones. A river is REACHED when any
-of its stations is forecast at or over its threshold on a day between 1 October and 31 December.</p>
-<h3 {_H}>Rivers</h3>
-{river_rows(p)}
-<p style='margin:14px 0 0'><img src='{chart_url}' width='760' alt='Highest station flow as a share of
-its threshold, last 30 days and 10-day forecast, per river' style='width:100%;max-width:760px;height:auto'></p>
+    return (f"<b>NOT REACHED</b> ({issued}): no station on the Wabi Shebelle or the Genale Dawa is "
+            f"forecast at or over its threshold between {day_month(first)} and {day_month(last)}.")
+
+
+def version_section(v: int, b: dict, chart_url: str, newest: str) -> str:
+    past_note = (f"Faint line: GloFAS version {v} reanalysis for the last 30 days, to {day_month(b['reanalysis_to'])}."
+                 if b.get("reanalysis_to") else "No recent reanalysis in this run.")
+    lag = ""
+    if v == 4 and b["issued"] < newest:
+        lag = (f" GloFAS moved to version 5 on 10 December 2026 and still produces version 4; the latest "
+               f"version 4 issue on EWDS is {long_date(b['issued'])}, and EWDS adds later issues once their "
+               f"archiving is complete.")
+    return f"""
+<h3 style='font-size:17px;margin:26px 0 4px;border-bottom:2px solid #c9d1da;padding-bottom:4px;max-width:760px'>
+GloFAS version {v}: {headline(b)}</h3>
+<p style='font-size:13px;color:#444;margin-top:4px;max-width:760px'>Forecast issued {long_date(b['issued'])},
+ensemble median{members_note(b)}, against thresholds from the GloFAS version {v} reanalysis.{lag}</p>
+<h4 {_H}>Rivers</h4>
+{river_rows(b)}
+<p style='margin:14px 0 0'><img src='{chart_url}' width='760' alt='GloFAS version {v}: highest station flow as a
+share of its threshold, last 30 days and 10-day forecast, per river' style='width:100%;max-width:760px;height:auto'></p>
 <p style='font-size:12px;color:#666;margin-top:0;max-width:760px'>{past_note} Strong line: the forecast.
 Grey bands: forecast days outside October to December, which do not count.</p>
-<h3 {_H}>Stations</h3>
-{station_rows(p)}
+<h4 {_H}>Stations</h4>
+{station_rows(b)}
+"""
+
+
+def render(p: dict, chart_urls: dict) -> tuple[str, str]:
+    blocks = versions(p)
+    newest = max(b["issued"] for _, b in blocks)
+    issued = pd.Timestamp(newest)
+    parts = [f"version {v}: {headline(b)}" for v, b in blocks]
+    leads = "".join(f"<li style='margin-bottom:4px'>{lead_line(v, b)}</li>" for v, b in blocks)
+    if not v5_processed(p):
+        parts.insert(0, "version 5: not processed")
+        leads = f"<li style='margin-bottom:4px'>{v5_not_processed_line(p)}</li>" + leads
+    subject = f"Ethiopia riverine floods | {issued.day} {issued:%b %Y} | " + " | ".join(parts)
+    sections = "".join(version_section(v, b, chart_urls[v], newest) for v, b in blocks)
+    body = f"""
+<ul style='font-size:15px;max-width:760px;padding-left:20px'>{leads}</ul>
+<p style='font-size:13px;color:#444;margin-top:0;max-width:760px'>9 stations in the Shabelle, Afder, Liban and
+Daawa zones. A river is REACHED when any of its stations is forecast at or over its threshold on a day between
+1 October and 31 December. Each GloFAS version's forecast is compared with thresholds from the same version's
+reanalysis.</p>
+{sections}
 <h3 {_H}>Basin rainfall (for information)</h3>
 {rain_rows(p)}
 <p style='font-size:13px;margin-top:18px'><a href='{PAGE_URL}'>Ethiopia Riverine Flood Watch</a>:
 map, charts and how the thresholds were set.</p>
 <p style='font-size:12px;color:#666;max-width:760px'>Monitoring only: there is no official trigger behind
-these thresholds and nothing is released when a river is REACHED. Thresholds: GloFAS version 4 reanalysis,
-October to December 2003 to 2025. All values are model quantities, not gauge readings.</p>
+these thresholds and nothing is released when a river is REACHED. Thresholds: GloFAS reanalysis of the same
+version, October to December 2003 to 2025. All values are model quantities, not gauge readings.</p>
 """
     return subject, body
 
@@ -323,23 +376,35 @@ def main() -> None:
     list_id = target_list()
     print(f"email mode: DRY_RUN={dry} TEST_EMAIL={test} list={list_id}")
     p = load_payload()
-    issued = p["issued"]
-    if not any(r["in_window"] for r in p["rivers_status"].values()):
-        print(f"issue {issued}: no forecast day in October to December, no email")
+    blocks = versions(p)
+    issued = p["issued"]  # version 4 issue (the log key kept from before version 5)
+    issued_v5 = p["v5"]["issued"] if v5_processed(p) else None
+    tag = f"v5 {issued_v5}, v4 {issued}"
+    newest = max((b for _, b in blocks), key=lambda b: b["issued"])
+    # the newest issue decides: a version 4 issue held back on EWDS stays in the window after the season
+    if not any(r["in_window"] for r in newest["rivers_status"].values()):
+        print(f"issues {tag}: the newest issue has no forecast day in October to December, no email")
         return
     log = [] if test else read_log()
-    if any(e.get("issued") == issued for e in log):
-        print(f"issue {issued}: email already sent (or its send started), nothing to do")
+    if any(e.get("issued") == issued and e.get("issued_v5") == issued_v5 for e in log):
+        print(f"issues {tag}: email already sent (or its send started), nothing to do")
         return
-    n = p.get("n_members")
-    if n is not None and n < ENSEMBLE_MEMBERS and not env_flag("EMAIL_FINAL_RUN", True):
-        print(f"issue {issued}: {n} of {ENSEMBLE_MEMBERS} members; the email waits for the catch-up run")
+    final = env_flag("EMAIL_FINAL_RUN", True)
+    if issued_v5 is None and not final:
+        print(f"issues {tag}: version 5 not processed; the email waits for the catch-up run")
+        return
+    short = [v for v, b in blocks if b.get("n_members") is not None and b["n_members"] < ENSEMBLE_MEMBERS]
+    if short and not final:
+        print(f"issues {tag}: version {short} short of {ENSEMBLE_MEMBERS} members; the email waits for the catch-up run")
+        return
+    if issued_v5 is not None and issued_v5 < issued and not final:
+        print(f"issues {tag}: version 5 behind version 4; the email waits for the catch-up run")
         return
 
-    png = chart(p, OUT_DIR / f"eth_flood_watch_{issued}.png")
+    pngs = {v: chart(b, OUT_DIR / f"eth_flood_watch_{b['issued']}_v{v}.png") for v, b in blocks}
     if dry:
-        subject, body = render(p, png.name)
-        html = OUT_DIR / f"eth_flood_watch_{issued}.html"
+        subject, body = render(p, {v: png.name for v, png in pngs.items()})
+        html = OUT_DIR / f"eth_flood_watch_{max(b['issued'] for _, b in blocks)}.html"
         html.write_text(f"<h2>{escape(subject)}</h2>{body}", encoding="utf-8")
         print(f"DRY_RUN: wrote {html}; subject {subject!r}; not sent")
         return
@@ -347,16 +412,16 @@ def main() -> None:
     from ocha_relay.listmonk import ListmonkClient
 
     client = ListmonkClient.from_env()
-    url = client.upload_media(png.read_bytes(), png.name)
-    subject, body = render(p, url)
-    name = f"eth-flood-watch-{issued}"
+    urls = {v: client.upload_media(png.read_bytes(), png.name) for v, png in pngs.items()}
+    subject, body = render(p, urls)
+    name = f"eth-flood-watch-{issued_v5 or issued}"
     if test:
         subject, name = f"[TEST] {subject}", f"[test] {name}"
     cid = client.create_campaign(name=name, subject=subject, body=body, list_ids=[list_id])
     if not test:
         # recorded BEFORE sending: if the send or anything after it fails, the catch-up run
         # does not send the issue again (a possible missed email, never a duplicate)
-        log.append({"issued": issued, "campaign": cid, "list": list_id, "subject": subject,
+        log.append({"issued": issued, "issued_v5": issued_v5, "campaign": cid, "list": list_id, "subject": subject,
                     "send_started": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")})
         write_log(log)
     client.send_campaign(cid, skip_confirmation=True)

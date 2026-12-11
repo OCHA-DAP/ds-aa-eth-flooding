@@ -32,7 +32,9 @@ concurrency: deyr-monitoring
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # step timeouts below add up to 130 min (EWDS queued a v5 request ~6 h on 10 Dec 2026):
+    # the job limit leaves room for the build and the email after them
+    timeout-minutes: 160
     env:
       DSCI_AZ_BLOB_DEV_SAS: ${{ secrets.DSCI_AZ_BLOB_DEV_SAS }}
       DSCI_AZ_BLOB_DEV_SAS_WRITE: ${{ secrets.DSCI_AZ_BLOB_DEV_SAS_WRITE }}
@@ -56,16 +58,36 @@ jobs:
           key: ${{ secrets.EWDS_API_KEY }}
           EOF
 
-      - name: Fetch latest operational forecast
+      - name: Fetch latest v4 forecast
+        # required: the page and email always carry a processed version 4
+        timeout-minutes: 40
+        run: python analysis/fetch_glofas_forecast_live.py
+
+      - name: Fetch latest v5 forecast (optional)
+        # on failure the page and email say "version 5 not processed" (V5_FETCH below)
+        id: fetch_v5
+        continue-on-error: true
+        timeout-minutes: 40
+        env:
+          GLOFAS_VERSION: v5
         run: python analysis/fetch_glofas_forecast_live.py
 
       - name: Fetch recent reanalysis (context on the charts; optional)
         continue-on-error: true
-        timeout-minutes: 30
+        timeout-minutes: 25
+        run: python analysis/fetch_glofas_reanalysis_recent.py
+
+      - name: Fetch recent v5 reanalysis (optional)
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          GLOFAS_VERSION: v5
         run: python analysis/fetch_glofas_reanalysis_recent.py
 
       - name: Build dashboard
         id: build
+        env:
+          V5_FETCH: ${{ steps.fetch_v5.outcome }}
         run: python analysis/make_dashboard.py
 
       - name: Commit and push the page

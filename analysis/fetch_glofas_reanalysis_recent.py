@@ -5,7 +5,7 @@ stations, so the page can show how each river has been running before the
 
 EWDS publishes the v4 intermediate reanalysis a few days behind real time.
 Each run fetches only the days not stored yet (up to the latest published
-day), one small request per box and month, extracts the same channel cells
+day), one small request per box and month (submitted together), extracts the same channel cells
 the forecast uses (raw/glofas/stations_v5_cells.csv), and keeps the last
 DAYS_KEPT days in processed/glofas/glofas_reanalysis_recent.parquet
 (station_id, valid_time, discharge).
@@ -18,6 +18,8 @@ import logging
 import os
 import sys
 import tempfile
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cdsapi
@@ -29,7 +31,10 @@ import yaml
 
 STAGE = "dev"
 PROJECT_PREFIX = "ds-aa-eth-flooding"
-OUT_BLOB = f"{PROJECT_PREFIX}/processed/glofas/glofas_reanalysis_recent.parquet"
+# GLOFAS_VERSION=v5 keeps the v5.0 intermediate reanalysis in its own file
+V5 = os.environ.get("GLOFAS_VERSION", "v4").lower() == "v5"
+SYSTEM_VERSION = "version_5_0" if V5 else "version_4_0"
+OUT_BLOB = f"{PROJECT_PREFIX}/processed/glofas/glofas_reanalysis_recent{'_v5' if V5 else ''}.parquet"
 DAYS_KEPT = 60
 CONSTRAINTS_URL = (
     "https://ewds.climate.copernicus.eu/api/catalogue/v1/collections/"
@@ -56,7 +61,7 @@ def latest_available() -> pd.Timestamp:
     cons = requests.get(CONSTRAINTS_URL, timeout=60).json()
     dates = []
     for b in cons:
-        if "version_4_0" not in b.get("system_version", []) or "intermediate" not in b.get("product_type", []):
+        if SYSTEM_VERSION not in b.get("system_version", []) or "intermediate" not in b.get("product_type", []):
             continue
         for y in b.get("year", []):
             for m in b.get("month", []):
@@ -88,18 +93,18 @@ def main() -> None:
     if days.empty:
         log.info(f"reanalysis up to date (latest published {latest.date()})")
         return
-    log.info(f"fetching v4 intermediate reanalysis for {len(days)} days, {days[0].date()} to {days[-1].date()}")
+    log.info(f"fetching {SYSTEM_VERSION} intermediate reanalysis for {len(days)} days, {days[0].date()} to {days[-1].date()}")
 
     cells = stratus.load_csv_from_blob(f"{PROJECT_PREFIX}/raw/glofas/stations_v5_cells.csv", stage=STAGE)
     cells["box"] = cells["v5_lon"].map(box_of)
     c = client()
-    rows = []
     tmp = Path(tempfile.mkdtemp())
+    jobs = []
     for box, area in BOXES.items():
         sts = cells[cells["box"] == box]
         for (y, m), part in pd.Series(days, index=days).groupby([days.year, days.month]):
             req = {
-                "system_version": "version_4_0",
+                "system_version": SYSTEM_VERSION,
                 "hydrological_model": "lisflood",
                 "product_type": "intermediate",
                 "variable": "average_river_discharge_in_the_last_24_hours",
@@ -108,20 +113,35 @@ def main() -> None:
                 "month": [f"{m:02d}"],
                 "day": [f"{d:02d}" for d in part.index.day],
                 "data_format": "netcdf",
+                "download_format": "unarchived",
                 "area": area,
             }
-            out = tmp / f"{box}_{y}{m:02d}.nc"
-            c.retrieve("cems-glofas-historical", req, str(out))
-            ds = xr.open_dataset(out)
-            var = next(v for v in ds.data_vars if "dis" in v.lower())
-            tname = "valid_time" if "valid_time" in ds[var].dims else "time"
-            for st in sts.itertuples():
-                s = ds[var].sel(latitude=st.v5_lat, longitude=st.v5_lon, method="nearest").to_series()
-                rows.append(pd.DataFrame({"station_id": st.station_id,
-                                          "valid_time": pd.to_datetime(s.index.get_level_values(tname)),
-                                          "discharge": s.values}))
-            ds.close()
-            log.info(f"  {box} {y}-{m:02d}: {len(part)} days")
+            jobs.append((box, y, m, len(part), sts, req, tmp / f"{box}_{y}{m:02d}.nc"))
+
+    # all month requests go into the EWDS queue at once: queued one after another, a first
+    # v5 run (60 days, three months) waited about 12 hours per request on 10-11 Dec 2026
+    def get(job):
+        req, out = job[5], job[6]
+        c.retrieve("cems-glofas-historical", req, str(out))
+        if zipfile.is_zipfile(out):  # the new EWDS form zips by default (10 Dec 2026)
+            with zipfile.ZipFile(out) as z:
+                out.write_bytes(z.read(next(n for n in z.namelist() if n.endswith(".nc"))))
+
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        list(pool.map(get, jobs))
+
+    rows = []
+    for box, y, m, n_days, sts, req, out in jobs:
+        ds = xr.open_dataset(out)
+        var = next(v for v in ds.data_vars if "dis" in v.lower())
+        tname = "valid_time" if "valid_time" in ds[var].dims else "time"
+        for st in sts.itertuples():
+            s = ds[var].sel(latitude=st.v5_lat, longitude=st.v5_lon, method="nearest").to_series()
+            rows.append(pd.DataFrame({"station_id": st.station_id,
+                                      "valid_time": pd.to_datetime(s.index.get_level_values(tname)),
+                                      "discharge": s.values}))
+        ds.close()
+        log.info(f"  {box} {y}-{m:02d}: {n_days} days")
     new = pd.concat(rows, ignore_index=True).dropna(subset=["discharge"])
     allr = pd.concat([stored, new], ignore_index=True)
     allr["valid_time"] = pd.to_datetime(allr["valid_time"]).dt.normalize()
