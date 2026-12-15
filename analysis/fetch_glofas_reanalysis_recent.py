@@ -57,9 +57,12 @@ def box_of(lon: float) -> str:
     return "gambella" if lon < 35.65 else "omo_rift"
 
 
-def latest_available() -> pd.Timestamp:
+def listed_days() -> set:
+    """Every day EWDS lists for SYSTEM_VERSION intermediate. The list can skip a day
+    (version_4_0 has no 6 Dec 2026, checked 15 Dec), and a request naming a day it does
+    not list is refused whole (400 "not a valid combination")."""
     cons = requests.get(CONSTRAINTS_URL, timeout=60).json()
-    dates = []
+    dates = set()
     for b in cons:
         if SYSTEM_VERSION not in b.get("system_version", []) or "intermediate" not in b.get("product_type", []):
             continue
@@ -67,10 +70,10 @@ def latest_available() -> pd.Timestamp:
             for m in b.get("month", []):
                 for d in b.get("day", []):
                     try:
-                        dates.append(pd.Timestamp(int(y), int(m), int(d)))
+                        dates.add(pd.Timestamp(int(y), int(m), int(d)))
                     except ValueError:
                         pass
-    return max(dates)
+    return dates
 
 
 def client() -> cdsapi.Client:
@@ -84,12 +87,16 @@ def main() -> None:
         stored["valid_time"] = pd.to_datetime(stored["valid_time"])
     except Exception:
         stored = pd.DataFrame(columns=["station_id", "valid_time", "discharge"])
-    latest = latest_available()
+    listed = listed_days()
+    latest = max(listed)
     # A requested day D comes back with valid_time D+1 (the 24 hours ending at D+1 00:00), so the days
     # already stored are valid_time - 1. Request every day in the window not stored yet, which also fills gaps.
     stored_days = set(pd.to_datetime(stored["valid_time"]).dt.normalize() - pd.Timedelta(days=1))
     window = pd.date_range(latest - pd.Timedelta(days=DAYS_KEPT - 1), latest, freq="D")
-    days = pd.DatetimeIndex([d for d in window if d not in stored_days])
+    unlisted = [d for d in window if d not in stored_days and d not in listed]
+    if unlisted:
+        log.info(f"not listed on EWDS, not requested: {', '.join(f'{d:%d %b}' for d in unlisted)}")
+    days = pd.DatetimeIndex([d for d in window if d not in stored_days and d in listed])
     if days.empty:
         log.info(f"reanalysis up to date (latest published {latest.date()})")
         return
