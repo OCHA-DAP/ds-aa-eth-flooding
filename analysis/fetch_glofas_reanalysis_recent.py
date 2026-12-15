@@ -57,9 +57,13 @@ def box_of(lon: float) -> str:
     return "gambella" if lon < 35.65 else "omo_rift"
 
 
-def latest_available() -> pd.Timestamp:
+def listed_days() -> set:
+    """Every day EWDS lists for SYSTEM_VERSION intermediate. The list can skip a day
+    (version_4_0 has no 6 Dec 2026, checked 15 Dec). A request for unlisted days only is
+    refused (400 "not a valid combination"); one with listed days as well went through on
+    14 Dec 2026 and returned no data for the unlisted day."""
     cons = requests.get(CONSTRAINTS_URL, timeout=60).json()
-    dates = []
+    dates = set()
     for b in cons:
         if SYSTEM_VERSION not in b.get("system_version", []) or "intermediate" not in b.get("product_type", []):
             continue
@@ -67,10 +71,10 @@ def latest_available() -> pd.Timestamp:
             for m in b.get("month", []):
                 for d in b.get("day", []):
                     try:
-                        dates.append(pd.Timestamp(int(y), int(m), int(d)))
+                        dates.add(pd.Timestamp(int(y), int(m), int(d)))
                     except ValueError:
                         pass
-    return max(dates)
+    return dates
 
 
 def client() -> cdsapi.Client:
@@ -84,7 +88,8 @@ def main() -> None:
         stored["valid_time"] = pd.to_datetime(stored["valid_time"])
     except Exception:
         stored = pd.DataFrame(columns=["station_id", "valid_time", "discharge"])
-    latest = latest_available()
+    listed = listed_days()
+    latest = max(listed)
     # A requested day D comes back with valid_time D+1 (the 24 hours ending at D+1 00:00), so the days
     # already stored are valid_time - 1. Request every day in the window not stored yet, which also fills gaps.
     stored_days = set(pd.to_datetime(stored["valid_time"]).dt.normalize() - pd.Timedelta(days=1))
@@ -120,9 +125,24 @@ def main() -> None:
 
     # all month requests go into the EWDS queue at once: queued one after another, a first
     # v5 run (60 days, three months) waited about 12 hours per request on 10-11 Dec 2026
+    # Every missing day is asked for, listed or not, so a day EWDS adds late is picked up.
+    # If EWDS refuses the request, it is asked again for the listed days only (none: skipped).
     def get(job):
         req, out = job[5], job[6]
-        c.retrieve("cems-glofas-historical", req, str(out))
+        try:
+            c.retrieve("cems-glofas-historical", req, str(out))
+        except requests.HTTPError as exc:
+            if getattr(exc.response, "status_code", None) != 400:
+                raise
+            y, m = job[1], job[2]
+            have = [d for d in req["day"] if pd.Timestamp(y, m, int(d)) in listed]
+            missing = [d for d in req["day"] if d not in have]
+            then = f"asking for the {len(have)} listed days" if have else "no other day to ask for"
+            log.warning(f"  {job[0]} {y}-{m:02d}: EWDS refused days {', '.join(missing) or '-'} "
+                        f"(not on EWDS); {then}")
+            if not have or not missing:
+                return
+            c.retrieve("cems-glofas-historical", {**req, "day": have}, str(out))
         if zipfile.is_zipfile(out):  # the new EWDS form zips by default (10 Dec 2026)
             with zipfile.ZipFile(out) as z:
                 out.write_bytes(z.read(next(n for n in z.namelist() if n.endswith(".nc"))))
@@ -132,6 +152,8 @@ def main() -> None:
 
     rows = []
     for box, y, m, n_days, sts, req, out in jobs:
+        if not out.exists():  # nothing on EWDS for the days asked
+            continue
         ds = xr.open_dataset(out)
         var = next(v for v in ds.data_vars if "dis" in v.lower())
         tname = "valid_time" if "valid_time" in ds[var].dims else "time"
@@ -141,7 +163,10 @@ def main() -> None:
                                       "valid_time": pd.to_datetime(s.index.get_level_values(tname)),
                                       "discharge": s.values}))
         ds.close()
-        log.info(f"  {box} {y}-{m:02d}: {n_days} days")
+        log.info(f"  {box} {y}-{m:02d}: {n_days} days asked")
+    if not rows:
+        log.info("no new reanalysis days on EWDS")
+        return
     new = pd.concat(rows, ignore_index=True).dropna(subset=["discharge"])
     allr = pd.concat([stored, new], ignore_index=True)
     allr["valid_time"] = pd.to_datetime(allr["valid_time"]).dt.normalize()
