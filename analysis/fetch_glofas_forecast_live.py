@@ -1,6 +1,7 @@
 """
 Fetch the latest GloFAS v4.0 forecast (cems-glofas-forecast,
-system_version=version_4_0, forcing ecmwf_ifs, 51-member ECMWF-ENS driven) for the Somali-region
+system_version=version_4_0, or version_4_0_legacy for issues after 8 Dec 2026,
+forcing ecmwf_ifs, 51-member ECMWF-ENS driven) for the Somali-region
 box, extract at the station channel cells, and upload for the dashboard.
 
 The latest available issue date is discovered from the collection's
@@ -73,29 +74,43 @@ ENSEMBLE_MEMBERS = 50  # perturbed members per operational issue (plus 1 control
 # produced for 10 months, but EWDS serves v4.0 issues only up to 8 Dec 2026
 # until their archiving is complete (EWDS notice, 10 Dec 2026). v5.0 issues
 # start on 9 Dec 2026 and are compared with v5 thresholds on the page.
+# On 14 Dec 2026 EWDS started listing the archived v4.0 issues after 8 Dec
+# under a second name, version_4_0_legacy (9-11 Dec on 15 Dec); version_4_0
+# still stops at 8 Dec. The legacy 10 Dec issue follows on from the 8 Dec v4.0
+# issue (all 384 cells of the box within 5% on 11 Dec) and not from v5.0
+# (median ratio 0.41), checked 15 Dec. A version_4_0 request for a later issue
+# returns v5.0 data, so each issue is asked under the name that lists it.
 SYSTEM_VERSION = "version_5_0" if V5 else "version_4_0"
+SYSTEM_VERSIONS = [SYSTEM_VERSION] if V5 else ["version_4_0", "version_4_0_legacy"]
 CONSTRAINTS_URL = (
     "https://ewds.climate.copernicus.eu/api/catalogue/v1/collections/"
     "cems-glofas-forecast/constraints.json"
 )
 
 
-def latest_issue_date() -> pd.Timestamp:
+def listed_issues() -> dict:
+    """Issue date -> the system_version name EWDS lists it under (the first of
+    SYSTEM_VERSIONS when both list it)."""
     cons = requests.get(CONSTRAINTS_URL, timeout=60).json()
-    dates = []
-    for block in cons:
-        if SYSTEM_VERSION not in block.get("system_version", []):
-            continue
-        if "ensemble_perturbed_forecasts" not in block.get("product_type", []):
-            continue
-        for y in block.get("year", []):
-            for m in block.get("month", []):
-                for d in block.get("day", []):
-                    try:
-                        dates.append(pd.Timestamp(int(y), int(m), int(d)))
-                    except ValueError:
-                        pass
-    return max(dates)
+    issues = {}
+    for name in reversed(SYSTEM_VERSIONS):
+        for block in cons:
+            if name not in block.get("system_version", []):
+                continue
+            if "ensemble_perturbed_forecasts" not in block.get("product_type", []):
+                continue
+            for y in block.get("year", []):
+                for m in block.get("month", []):
+                    for d in block.get("day", []):
+                        try:
+                            issues[pd.Timestamp(int(y), int(m), int(d))] = name
+                        except ValueError:
+                            pass
+    return issues
+
+
+def latest_issue_date() -> pd.Timestamp:
+    return max(listed_issues())
 
 
 def load_cells() -> pd.DataFrame:
@@ -166,9 +181,9 @@ def n_members(path: Path) -> int:
         return int(ds.sizes.get("number", 1))
 
 
-def download(client, issue, product, area, local: Path, blob_name: str) -> None:
+def download(client, issue, product, area, local: Path, blob_name: str, version: str) -> None:
     client.retrieve("cems-glofas-forecast", {
-        "system_version": SYSTEM_VERSION,
+        "system_version": version,
         "forcing": "ecmwf_ifs",
         "product_type": product,
         "variable": "average_river_discharge_in_the_last_24_hours",
@@ -189,7 +204,7 @@ def download(client, issue, product, area, local: Path, blob_name: str) -> None:
         )
 
 
-def fetch_issue(client, issue, cells, existing) -> list:
+def fetch_issue(client, issue, cells, existing, version: str) -> list:
     """Fetch and extract both products for every box for one issue date.
     Raises on any failure, so the caller can fall back to an earlier issue."""
     frames = []
@@ -208,7 +223,7 @@ def fetch_issue(client, issue, cells, existing) -> list:
                     )
                     log.info(f"{stem}: pulled raw from blob")
                 else:
-                    download(client, issue, product, area, local, blob_name)
+                    download(client, issue, product, area, local, blob_name, version)
                     log.info(f"{stem}: downloaded + uploaded")
             unzip_inplace(local)  # also a zip left in scratch or on blob by an earlier run
             # EWDS can serve an issue before all its members are published
@@ -221,7 +236,7 @@ def fetch_issue(client, issue, cells, existing) -> list:
                         break
                     log.warning(f"{stem}: {n} of {ENSEMBLE_MEMBERS} members stored; downloading again")
                     retry_area = [area[0] + 0.05 * k] + list(area[1:])
-                    download(client, issue, product, retry_area, local, blob_name)
+                    download(client, issue, product, retry_area, local, blob_name, version)
                     n, retried = n_members(local), True
                 if n < ENSEMBLE_MEMBERS:
                     log.warning(f"{stem}: EWDS still serves {n} of {ENSEMBLE_MEMBERS} members; using them for now")
@@ -235,8 +250,9 @@ def main() -> None:
     cfg = yaml.safe_load(open(os.path.expanduser("~/.cdsapirc")))
     client = cdsapi.Client(url="https://ewds.climate.copernicus.eu/api", key=cfg["key"])
 
-    latest = latest_issue_date()
-    log.info(f"latest {SYSTEM_VERSION} issue on EWDS: {latest:%Y-%m-%d}")
+    listed = listed_issues()
+    latest = max(listed)
+    log.info(f"latest {SYSTEM_VERSION} issue on EWDS: {latest:%Y-%m-%d} (listed as {listed[latest]})")
     cells = load_cells()
 
     existing = set(
@@ -249,8 +265,10 @@ def main() -> None:
     frames, used = None, None
     for back in range(4):
         issue = latest - pd.Timedelta(days=back)
+        if issue not in listed:  # never ask a name for an issue it does not list
+            continue
         try:
-            frames = fetch_issue(client, issue, cells, existing)
+            frames = fetch_issue(client, issue, cells, existing, listed[issue])
             used = issue
             break
         except Exception as e:
